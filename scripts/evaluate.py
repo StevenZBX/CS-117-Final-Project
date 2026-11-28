@@ -9,11 +9,97 @@ import time
 import tempfile
 import cv2
 import numpy as np
-from dataset_load import ROOT, get_data_root, validate_splits, load_pairs, errors, score
+from dataset_load import (ROOT, get_data_root, validate_splits, load_pairs, errors, score,
+                          homography_error, error_auc)
 
 MODULES = {"A": "method_A", "B": "method_B", "C": "method_C"}
-FIELDS = ["sequence", "category", "k", "num_matches"] + [f"mma@{t}" for t in range(1, 11)]
-PARAMETER_FIELDS = ["method", "parameter", "value", "train_mma@3", "config_id", "train_manifest_id"]
+FIELDS = (["sequence", "category", "k", "num_matches"] + [f"mma@{t}" for t in range(1, 11)]
+          + ["num_inliers", "h_error", "h_error_norm"])
+PARAMETER_FIELDS = ["method", "parameter", "value", "ransac_threshold", "selection_metric", "train_score",
+                    "train_mma@3", "config_id", "train_manifest_id"]
+SUMMARY_FIELDS = ["comparison", "metric", "value", "ci_low", "ci_high"]
+
+
+def selection_metric(config):
+    if config["homography"]["selection"] != "mean_auc":
+        raise ValueError("Unsupported selection metric")
+    return "mean_h_auc"
+
+
+def auc_names(config):
+    return [f"h_auc@{t}" for t in config["homography"]["auc_thresholds"]] + ["mean_h_auc"]
+
+
+def summarize(rows, config):
+    """Pair-set summary: homography AUCs (normalized corner error) over all pairs, plus
+    mean MMA@3, match and RANSAC inlier counts."""
+    thresholds = config["homography"]["auc_thresholds"]
+    aucs = error_auc([row["h_error_norm"] for row in rows], thresholds)
+    return {**{f"h_auc@{t}": auc for t, auc in zip(thresholds, aucs)},
+            "mean_h_auc": float(np.mean(aucs)),
+            "mma@3": float(np.mean([row["mma@3"] for row in rows])),
+            "num_matches": float(np.mean([row["num_matches"] for row in rows])),
+            "num_inliers": float(np.mean([row["num_inliers"] for row in rows]))}
+
+
+def format_summary(summary):
+    return " ".join(f"{key}={value:.4f}" if key.startswith(("h_auc", "mean_h_auc", "mma"))
+                    else f"{key}={value:.0f}" for key, value in summary.items())
+
+
+def bootstrap_aucs(results, thresholds, samples, seed=0):
+    """Sequence-level bootstrap of homography AUCs.
+
+    Pairs from one sequence are correlated, so whole sequences are resampled. All methods use
+    the same resamples, which makes method differences paired. Returns, per method, an array
+    of shape (samples, len(thresholds) + 1): the AUCs followed by their mean.
+    """
+    methods = list(results)
+    sequences = sorted({row["sequence"] for row in results[methods[0]]})
+    errs = {m: {s: [r["h_error_norm"] for r in rows if r["sequence"] == s] for s in sequences}
+            for m, rows in results.items()}
+    rng = np.random.default_rng(seed)
+    draws = {m: np.empty((samples, len(thresholds) + 1)) for m in methods}
+    for i in range(samples):
+        pick = rng.integers(0, len(sequences), len(sequences))
+        for m in methods:
+            aucs = error_auc(np.concatenate([errs[m][sequences[j]] for j in pick]), thresholds)
+            draws[m][i] = aucs + [np.mean(aucs)]
+    return draws
+
+
+def comparison_rows(results, config):
+    """Per-method AUCs and pairwise AUC differences, each with a 95% bootstrap interval."""
+    homography = config["homography"]
+    names = auc_names(config)
+    draws = bootstrap_aucs(results, homography["auc_thresholds"], homography["bootstrap_samples"])
+    summaries = {m: summarize(rows, config) for m, rows in results.items()}
+    out = []
+    for m in results:
+        for j, name in enumerate(names):
+            low, high = np.percentile(draws[m][:, j], [2.5, 97.5])
+            out.append({"comparison": m, "metric": name, "value": summaries[m][name],
+                        "ci_low": low, "ci_high": high})
+    methods = list(results)
+    for i, a in enumerate(methods):
+        for b in methods[i + 1:]:
+            for j, name in enumerate(names):
+                low, high = np.percentile(draws[a][:, j] - draws[b][:, j], [2.5, 97.5])
+                out.append({"comparison": f"{a}-{b}", "metric": name,
+                            "value": summaries[a][name] - summaries[b][name], "ci_low": low, "ci_high": high})
+    return out
+
+
+def print_comparison(rows):
+    print("Homography AUC (corner error at the normalized short side), 95% sequence-bootstrap CI:")
+    for row in rows:
+        difference = "-" in row["comparison"]
+        flag, fmt = "", ".4f"
+        if difference:
+            flag = "  (CI excludes 0)" if row["ci_low"] > 0 or row["ci_high"] < 0 else "  (CI includes 0)"
+            fmt = "+.4f"
+        print(f"  {row['comparison']:>4} {row['metric']:<11} {row['value']:{fmt}} "
+              f"[{row['ci_low']:{fmt}}, {row['ci_high']:{fmt}}]{flag}")
 
 
 def build_backends(names, config, cache, device, method_configs=None):
@@ -64,10 +150,12 @@ def read_results(path):
             raise ValueError(f"Unexpected CSV columns in {path}; expected {FIELDS}")
         rows = list(reader)
     for row in rows:
-        for key in ("k", "num_matches"):
+        for key in ("k", "num_matches", "num_inliers"):
             row[key] = int(row[key])
         for t in range(1, 11):
             row[f"mma@{t}"] = float(row[f"mma@{t}"])
+        row["h_error"] = float(row["h_error"])
+        row["h_error_norm"] = float(row["h_error_norm"])
     return rows
 
 
@@ -102,10 +190,26 @@ def validate_config(config, methods):
         raise ValueError("Invalid feature configuration")
     if "B" in methods and config["descriptor_normalization"] != "rootsift":
         raise ValueError("A/B must share RootSIFT features for pretrained LightGlue")
+    homography = config["homography"]
+    auc_thresholds = homography["auc_thresholds"]
+    ransac_candidates = homography["ransac_threshold_candidates"]
+    if (homography["estimator"] != "opencv_ransac" or homography["selection"] != "mean_auc"
+            or not homography["normalized_short_side"] > 0
+            or not homography["ransac_reproj_threshold"] > 0
+            or not ransac_candidates or ransac_candidates != sorted(set(ransac_candidates))
+            or ransac_candidates[0] <= 0
+            or not isinstance(homography["max_iters"], int) or homography["max_iters"] <= 0
+            or not 0 < homography["confidence"] < 1
+            or not auc_thresholds or auc_thresholds != sorted(set(auc_thresholds))
+            or auc_thresholds[0] <= 0
+            or not isinstance(homography["bootstrap_samples"], int) or homography["bootstrap_samples"] <= 0):
+        raise ValueError("Invalid homography/RANSAC configuration")
 
 
 def train_manifest_id():
-    return hashlib.sha256((ROOT / "splits/hpatches_train.txt").read_bytes()).hexdigest()
+    # Normalize line endings so a Windows (CRLF) checkout hashes the same as macOS/Linux (LF).
+    content = (ROOT / "splits/hpatches_train.txt").read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(content).hexdigest()
 
 
 def load_best_config(method, config, parameters):
@@ -122,34 +226,66 @@ def load_best_config(method, config, parameters):
     row = rows[0]
     parameter = "ratio" if method == "A" else "filter_threshold"
     if (row["method"] != method or row["parameter"] != parameter
+            or row["selection_metric"] != selection_metric(config)
             or row["config_id"] != config_id(config) or row["train_manifest_id"] != train_manifest_id()):
         raise ValueError(f"Saved parameters do not match current configuration/train manifest: {path}. Rerun train.py.")
-    value, accuracy = float(row["value"]), float(row["train_mma@3"])
-    if not np.isfinite(value) or not 0 < value < 1 or not np.isfinite(accuracy) or not 0 <= accuracy <= 1:
+    value, train_score, accuracy = float(row["value"]), float(row["train_score"]), float(row["train_mma@3"])
+    ransac = float(row["ransac_threshold"])
+    if (not np.isfinite(value) or not 0 < value < 1
+            or ransac not in config["homography"]["ransac_threshold_candidates"]
+            or not all(np.isfinite(x) and 0 <= x <= 1 for x in (train_score, accuracy))):
         raise ValueError(f"Invalid best-parameter values: {path}")
-    print(f"{method}: saved {parameter}={value}, train MMA@3={accuracy:.6f}")
-    return {**config, parameter: value}
+    print(f"{method}: saved {parameter}={value}, RANSAC threshold={ransac}px, "
+          f"train {row['selection_metric']}={train_score:.6f}, train MMA@3={accuracy:.6f}")
+    return {**config, parameter: value, "homography": {**config["homography"], "ransac_reproj_threshold": ransac}}
 
 
-def run_pairs(name, config, data, ids, cache, device):
-    """Common pair runner; callers supply their validated, fixed split IDs."""
+def match_pairs(name, config, data, ids, cache, device):
+    """Run one matcher over the split and keep the matches, so RANSAC scoring can reuse them."""
     cv2.setNumThreads(config["opencv_threads"])
     cv2.setRNGSeed(0)
     backend = build_backends([name], config, cache, device)[name]
-    rows = []
+    matched = []
     started = time.perf_counter()
     for i, sequence in enumerate(ids):
         for k in range(2, 7):
             image0, image1, H = load_pairs(data / sequence, k, config["max_side"])
             p0, p1 = match_points(backend, image0, image1)
             err = errors(H, p0, p1)
-            rows.append({"sequence": sequence,
-                         "category": "illumination" if sequence.startswith("i_") else "viewpoint",
-                         "k": k, "num_matches": len(p0),
-                         **{f"mma@{t}": score(err, t) for t in range(1, 11)}})
+            matched.append({"sequence": sequence,
+                            "category": "illumination" if sequence.startswith("i_") else "viewpoint",
+                            "k": k, "num_matches": len(p0),
+                            **{f"mma@{t}": score(err, t) for t in range(1, 11)},
+                            "p0": p0, "p1": p1, "H": H, "shape": image0.shape[:2]})
         if hasattr(backend[1], "clear_memory"):
             backend[1].clear_memory()
         print(f"{name} [{i+1}/{len(ids)}] {sequence} {time.perf_counter()-started:.1f}s", flush=True)
+    return matched
+
+
+def score_pairs(matched, homography, ransac_threshold=None):
+    """Add RANSAC homography results to matched pairs.
+
+    The RANSAC threshold and the reported h_error_norm are in pixels at a normalized image
+    short side (normalized_short_side, 480 as in LightGlue's HPatches protocol), so they mean
+    the same thing for every sequence regardless of its image size. h_error keeps the raw
+    corner error in pixels of the resized images.
+    """
+    threshold = homography["ransac_reproj_threshold"] if ransac_threshold is None else ransac_threshold
+    rows = []
+    for pair in matched:
+        scale = homography["normalized_short_side"] / min(pair["shape"])
+        h_error, num_inliers = homography_error(pair["H"], pair["p0"], pair["p1"], pair["shape"],
+                                                threshold / scale, homography["max_iters"],
+                                                homography["confidence"])
+        rows.append({**{key: pair[key] for key in FIELDS if key in pair},
+                     "num_inliers": num_inliers, "h_error": h_error, "h_error_norm": h_error * scale})
+    return rows
+
+
+def run_pairs(name, config, data, ids, cache, device):
+    """Common pair runner; callers supply their validated, fixed split IDs."""
+    rows = score_pairs(match_pairs(name, config, data, ids, cache, device), config["homography"])
     validate_results({name: rows})
     return rows
 
@@ -163,12 +299,20 @@ def evaluate(args):
     settings = {name: dict(config) if args.use_defaults else load_best_config(name, config, args.parameters)
                 for name in args.methods}
     print(f"test only: {len(ids)} sequences / {len(ids)*5} pairs per method")
-    paths = {}
+    paths, results = {}, {}
     for name in args.methods:
         rows = run_pairs(name, settings[name], data, ids, args.cache, args.device)
         paths[name] = args.output / f"test_{name}.csv"
         write_results(paths[name], rows)
+        results[name] = rows
+        print(f"{name} test: {format_summary(summarize(rows, config))}")
         print(f"Saved {paths[name]}")
+    # The summary covers the methods evaluated in this run.
+    summary = comparison_rows(results, config)
+    summary_path = args.output / "test_summary.csv"
+    write_csv(summary_path, summary, SUMMARY_FIELDS)
+    print_comparison(summary)
+    print(f"Saved {summary_path}")
     return paths
 
 
@@ -209,37 +353,64 @@ def validate_results(results):
             values=[float(row[f'mma@{t}']) for t in range(1,11)]
             if not all(np.isfinite(v) and 0<=v<=1 for v in values) or values != sorted(values):
                 raise ValueError('MMA must be finite, within [0,1], and monotone')
+            if not 0 <= row['num_inliers'] <= row['num_matches']:
+                raise ValueError('RANSAC inliers must be between 0 and the match count')
+            for key in ('h_error','h_error_norm'):
+                if np.isnan(row[key]) or row[key] < 0:
+                    raise ValueError('Homography error must be non-negative (inf marks a failed estimate)')
+            if np.isinf(row['h_error']) != np.isinf(row['h_error_norm']):
+                raise ValueError('Raw and normalized homography errors disagree on failure')
         if expected is not None and keys != expected:
             raise ValueError('Cannot compare methods evaluated on different image pairs')
         expected=keys
 
 
-def plot_results(results, figure=None, split="test"):
+def plot_results(results, figure=None, split="test", auc_thresholds=(1, 3, 5), bootstrap_samples=1000,
+                 normalized_short_side=480):
+    """Primary panels: RANSAC homography accuracy and AUC with 95% sequence-bootstrap CIs.
+    Diagnostic panels: MMA by pair index, MMA by threshold, matches vs RANSAC inliers."""
     import matplotlib.pyplot as plt
     validate_results(results)
     methods=[m for m in LABELS if m in results]
-    fig,axes=plt.subplots(3,2,figsize=(12,11))
+    auc_thresholds=list(auc_thresholds)
+    fig,axes=plt.subplots(5,2,figsize=(12,19))
+    width=.8/len(methods)
     for j,category in enumerate(['illumination','viewpoint']):
-        mean_matches=[]
-        for method in methods:
-            sub=[r for r in results[method] if r['category']==category]
-            if not sub:continue
+        subs={m:[r for r in results[m] if r['category']==category] for m in methods}
+        if not subs[methods[0]]:continue
+        draws=bootstrap_aucs(subs,auc_thresholds,bootstrap_samples)
+        for i,method in enumerate(methods):
+            sub=subs[method]
+            h_errors=np.array([r['h_error_norm'] for r in sub],dtype=float)
+            aucs=np.array(error_auc(h_errors,auc_thresholds))
+            axes[0,j].plot(range(1,11),[np.mean(h_errors<t) for t in range(1,11)],'o-',color=COLORS[method],
+                           label=f'{method}: {LABELS[method]}')
+            low,high=np.percentile(draws[method][:,:len(auc_thresholds)],[2.5,97.5],axis=0)
+            x=np.arange(len(auc_thresholds))+(i-(len(methods)-1)/2)*width
+            bars=axes[1,j].bar(x,aucs,width,color=COLORS[method],label=method,capsize=3,
+                               yerr=[np.maximum(aucs-low,0),np.maximum(high-aucs,0)])
+            axes[1,j].bar_label(bars,fmt='%.3f',padding=2,fontsize=7,label_type='center',color='white')
             ks=sorted(set(int(r['k']) for r in sub))
             mean3=np.mean([r['mma@3'] for r in sub])
-            axes[0,j].plot(ks,[np.mean([r['mma@3'] for r in sub if int(r['k'])==k]) for k in ks],
-                           'o-',color=COLORS[method],label=f'{method}: {LABELS[method]} (mean {mean3:.4f})')
-            axes[1,j].plot(range(1,11),[np.mean([r[f'mma@{t}'] for r in sub]) for t in range(1,11)],
+            axes[2,j].plot(ks,[np.mean([r['mma@3'] for r in sub if int(r['k'])==k]) for k in ks],
+                           'o-',color=COLORS[method],label=f'{method} (mean {mean3:.4f})')
+            axes[3,j].plot(range(1,11),[np.mean([r[f'mma@{t}'] for r in sub]) for t in range(1,11)],
                            'o-',color=COLORS[method],label=method)
-            mean_matches.append((method,float(np.mean([r['num_matches'] for r in sub]))))
-        axes[0,j].set(title=category.capitalize(),xlabel='Target image index k (pair 1 -> k)',xticks=range(2,7),ylim=(0,1))
-        axes[1,j].set(xlabel='Threshold (resized-image pixels)',ylim=(0,1))
-        if mean_matches:
-            bars=axes[2,j].bar([m for m,_ in mean_matches],[v for _,v in mean_matches],color=[COLORS[m] for m,_ in mean_matches],width=.55)
-            axes[2,j].bar_label(bars,fmt='%.1f',padding=3)
-            axes[2,j].margins(y=.2)
-            axes[0,j].legend(fontsize=8)
-        axes[2,j].set(xlabel='Method',ylabel='Mean returned matches')
-    axes[0,0].set_ylabel('MMA@3px');axes[1,0].set_ylabel('MMA')
+            matches=np.mean([r['num_matches'] for r in sub]);inliers=np.mean([r['num_inliers'] for r in sub])
+            axes[4,j].bar(method,matches,color=COLORS[method],alpha=.35,width=.55)
+            bar=axes[4,j].bar(method,inliers,color=COLORS[method],width=.55)
+            axes[4,j].text(i,matches,f'{matches:.0f}',ha='center',va='bottom',fontsize=9)
+            axes[4,j].bar_label(bar,fmt='%.0f',label_type='center',color='white',fontsize=9)
+        unit=f'px @ {normalized_short_side}px short side'
+        axes[0,j].set(title=category.capitalize(),xlabel=f'Mean corner error threshold ({unit})',ylim=(0,1))
+        axes[1,j].set(xticks=range(len(auc_thresholds)),xticklabels=[f'AUC@{t}px' for t in auc_thresholds],ylim=(0,1))
+        axes[2,j].set(xlabel='Target image index k (pair 1 -> k)',xticks=range(2,7),ylim=(0,1))
+        axes[3,j].set(xlabel='Match reprojection threshold (resized-image pixels)',ylim=(0,1))
+        axes[4,j].set(xlabel='Method (light: returned matches, solid: RANSAC inliers)')
+        axes[4,j].margins(y=.15)
+        for row in (0,1,2):axes[row,j].legend(fontsize=8)
+    axes[0,0].set_ylabel('Homography accuracy (RANSAC)');axes[1,0].set_ylabel('Homography AUC (95% CI)')
+    axes[2,0].set_ylabel('MMA@3px');axes[3,0].set_ylabel('MMA');axes[4,0].set_ylabel('Mean count per pair')
     for ax in axes.flat:ax.grid(axis='y',alpha=.25)
     pairs=len(next(iter(results.values())))
     fig.suptitle(f'HPatches {split} | {" / ".join(methods)} | {pairs} pairs per method',fontsize=15)

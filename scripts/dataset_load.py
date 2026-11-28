@@ -56,6 +56,50 @@ def score(err, threshold):
     return float(np.mean(err < threshold)) if len(err) else 0.
 
 
+def homography_error(H, p0, p1, image_shape, ransac_threshold, max_iters, confidence):
+    """Estimate a homography from matches with OpenCV RANSAC and score it against H.
+
+    Returns (mean corner error in pixels of these images, RANSAC inlier count). Following
+    glue-factory's homography_corner_error, the image-0 corners (0,0), (W,0), (W,H), (0,H) are
+    warped by the estimate and by the ground truth. Fewer than 4 matches or a failed estimate
+    gives inf. ransac_threshold is in pixels of these images.
+    """
+    if len(p0) < 4:
+        return np.inf, 0
+    try:
+        estimate, mask = cv2.findHomography(p0, p1, cv2.RANSAC, ransac_threshold,
+                                            maxIters=max_iters, confidence=confidence)
+    except cv2.error:
+        return np.inf, 0
+    if estimate is None or mask is None:
+        return np.inf, 0
+    h, w = image_shape[:2]
+    corners = np.array([[0, 0], [w, 0], [w, h], [0, h]], dtype=np.float64)
+    q = np.column_stack([corners, np.ones(4)]) @ H.T
+    target = q[:, :2] / q[:, 2:]
+    return float(np.mean(errors(estimate, corners, target))), int(mask.sum())
+
+
+def error_auc(errs, thresholds):
+    """Normalized area under the cumulative error curve up to each threshold.
+
+    Same computation as glue-factory's cal_error_auc (without its display rounding);
+    infinite errors (failed estimates) count as never recovered.
+    """
+    errs = np.sort(np.asarray(errs, dtype=np.float64))
+    if not len(errs) or np.isnan(errs).any():
+        raise ValueError("AUC needs a non-empty, NaN-free error list")
+    recall = np.r_[0., np.arange(1, len(errs) + 1) / len(errs)]
+    errs = np.r_[0., errs]
+    aucs = []
+    for t in thresholds:
+        last = np.searchsorted(errs, t)
+        r = np.r_[recall[:last], recall[last - 1]]
+        e = np.r_[errs[:last], t]
+        aucs.append(float(np.sum(np.diff(e) * (r[1:] + r[:-1]) / 2) / t))
+    return aucs
+
+
 
 
 def validate_splits(data, split):
