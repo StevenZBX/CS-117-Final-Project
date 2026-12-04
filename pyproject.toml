@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 # ABC runtime dependencies; keep aligned with requirements.txt.
 # pip installs LightGlue and its dependencies automatically from this pinned revision;
-# no third_party checkout is required to run train.py, evaluate.py, or demo.ipynb.
+# no third_party checkout is required to run the scripts or notebook in src/.
 dependencies = [
     "numpy",
     "opencv-python",

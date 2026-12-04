@@ -15,8 +15,8 @@ import time
 from pathlib import Path
 import cv2
 import numpy as np
-from dataset_load import ROOT, get_data_root, validate_splits, load_image, errors, score
-from evaluate import (MODULES, LABELS, COLORS, validate_config, load_best_config, build_backends,
+from dataset_load import ROOT, get_data_root, validate_splits, load_image
+from evaluate import (BEST_PARAMETERS_DIR, MODULES, LABELS, COLORS, validate_config, load_best_config, build_backends,
                       match_points, score_pairs, bootstrap_aucs, auc_names, error_auc, write_csv)
 
 # Levels per factor, mildest first; the first level of every factor is "no change".
@@ -31,9 +31,9 @@ AXIS_LABELS = {"brightness": "Global brightness gain (lower is darker)",
                "rotation": "In-plane rotation (degrees)",
                "tilt": "Out-of-plane tilt (degrees)"}
 PHOTOMETRIC = {"brightness", "shadow"}
-ROW_FIELDS = ["sequence", "axis", "level", "num_matches", "mma@3", "num_inliers", "h_error", "h_error_norm"]
+ROW_FIELDS = ["sequence", "axis", "level", "num_matches", "num_inliers", "h_error", "h_error_norm"]
 SUMMARY_FIELDS = (["method", "axis", "level", "pairs"] + ["h_auc@1", "h_auc@3", "h_auc@5", "mean_h_auc"]
-                  + ["ci_low", "ci_high", "mma@3", "num_matches", "num_inliers"])
+                  + ["ci_low", "ci_high", "num_matches", "num_inliers"])
 
 
 def apply_gain(image, gain):
@@ -145,7 +145,7 @@ def run(args):
                     else:
                         p0, p1 = match_points(backends[name], image0, image1)
                     matched[name].append({"sequence": sequence, "axis": axis, "level": level,
-                                          "num_matches": len(p0), "mma@3": score(errors(H, p0, p1), 3),
+                                          "num_matches": len(p0),
                                           "p0": p0, "p1": p1, "H": H, "shape": image0.shape[:2]})
             for backend in backends.values():
                 if hasattr(backend[1], "clear_memory"):
@@ -154,7 +154,7 @@ def run(args):
     results = {}
     for name in args.methods:
         scored = score_pairs(matched[name], settings[name]["homography"])
-        results[name] = [{**{key: pair[key] for key in ("sequence", "axis", "level", "num_matches", "mma@3")},
+        results[name] = [{**{key: pair[key] for key in ("sequence", "axis", "level", "num_matches")},
                           **{key: row[key] for key in ("num_inliers", "h_error", "h_error_norm")}}
                          for pair, row in zip(matched[name], scored)]
         path = args.output / f"stress_{name}.csv"
@@ -171,7 +171,7 @@ def run(args):
 
 def summarize(results, axes, config):
     """Per method, factor and level: AUCs, a 95% bootstrap CI of mean AUC over source images,
-    and mean MMA@3 / match / inlier counts."""
+    and mean match and inlier counts."""
     homography = config["homography"]
     thresholds = homography["auc_thresholds"]
     if thresholds != [1, 3, 5]:
@@ -188,7 +188,7 @@ def summarize(results, axes, config):
                 out.append({"method": m, "axis": axis, "level": level, "pairs": len(rows),
                             **dict(zip(names, aucs + [float(np.mean(aucs))])), "ci_low": low, "ci_high": high,
                             **{key: float(np.mean([r[key] for r in rows]))
-                               for key in ("mma@3", "num_matches", "num_inliers")}})
+                               for key in ("num_matches", "num_inliers")}})
     return out
 
 
@@ -263,8 +263,8 @@ def main():
     parser.add_argument("--device", choices=["auto", "cpu", "cuda", "mps"], default="auto")
     parser.add_argument("--data", type=Path, help="Local dataset; otherwise local default or download")
     parser.add_argument("--config", type=Path, default=ROOT / "configs/experiment.json")
-    parser.add_argument("--output", type=Path, default=ROOT / "results")
-    parser.add_argument("--parameters", type=Path, default=ROOT / "configs/best_parameters")
+    parser.add_argument("--output", type=Path, default=ROOT / "results/stress")
+    parser.add_argument("--parameters", type=Path, default=BEST_PARAMETERS_DIR)
     parser.add_argument("--use-defaults", action="store_true", help="Use the base configuration instead of saved train parameters")
     args = parser.parse_args()
     if len(set(args.methods)) != len(args.methods) or len(set(args.axes)) != len(args.axes):

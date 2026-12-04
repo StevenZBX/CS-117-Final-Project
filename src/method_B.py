@@ -4,7 +4,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from lightglue import LightGlue
-from method_A import FeatureStore, extract_keypoints, reprojection_error
+from method_A import FeatureStore
 from method_C import resolve_device
 
 

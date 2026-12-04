@@ -4,7 +4,6 @@ from pathlib import Path
 import torch
 from lightglue import LightGlue, SuperPoint
 from lightglue.utils import numpy_image_to_torch, rbd
-from dataset_load import errors
 
 
 def resolve_device(device="auto"):
@@ -42,14 +41,6 @@ def build_model(device="cpu", config=None, cache_dir=None):
 
 
 @torch.inference_mode()
-def extract_keypoints(extractor, image, device="cpu"):
-    """Return all detected (N,2) locations in input-image coordinates."""
-    device = resolve_device(device)
-    features = extractor.extract(numpy_image_to_torch(image).to(device), resize=None)
-    return rbd(features)["keypoints"].cpu().numpy().reshape(-1, 2)
-
-
-@torch.inference_mode()
 def match(extractor, matcher, img1, imgk, device="cpu"):
     """Return two matching (N,2) NumPy arrays, including (0,2) when empty."""
     device = resolve_device(device)
@@ -60,11 +51,6 @@ def match(extractor, matcher, img1, imgk, device="cpu"):
     indices = out["matches"]
     return (feats1["keypoints"][indices[:, 0]].cpu().numpy().reshape(-1, 2),
             featsk["keypoints"][indices[:, 1]].cpu().numpy().reshape(-1, 2))
-
-
-def reprojection_error(kpts0, kpts1, H):
-    """Forward pixel errors; points and H must share a coordinate system."""
-    return errors(H, kpts0, kpts1)
 
 
 if __name__ == "__main__":

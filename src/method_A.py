@@ -5,7 +5,6 @@ import hashlib
 import json
 import cv2
 import numpy as np
-from dataset_load import errors
 
 
 @dataclass(frozen=True)
@@ -98,18 +97,11 @@ def build_model(device="cpu", config=None, cache_dir=None):
     return FeatureStore(config, cache_dir or root / "data/feature_cache"), RatioMatcher(config)
 
 
-def extract_keypoints(extractor, image, device="cpu"):
-    return extractor.get(image).keypoints.copy()
-
-
 def match(extractor, matcher, img1, imgk, device="cpu"):
     f0, f1 = extractor.get(img1), extractor.get(imgk)
     indices = matcher.match(f0, f1)
     return f0.keypoints[indices[:, 0]].copy(), f1.keypoints[indices[:, 1]].copy()
 
-
-def reprojection_error(kpts0, kpts1, H):
-    return errors(H, kpts0, kpts1)
 
 if __name__ == "__main__":
     from evaluate import main

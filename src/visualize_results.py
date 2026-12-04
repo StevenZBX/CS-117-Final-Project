@@ -3,20 +3,21 @@
 matrix: every pair x method of an evaluated split as one cell colored by homography corner
         error (read from results/<split>_A/B/C.csv; nothing is recomputed).
 sweep:  an animated GIF that changes one synthetic factor continuously on one train image and
-        shows A/B/C's matches (green correct, red wrong) and RANSAC outlines frame by frame, with
+        shows A/B/C's matches and RANSAC outlines frame by frame, with
         the corner error of each method traced below.
 
-    python scripts/visualize_results.py matrix [--split test]
-    python scripts/visualize_results.py sweep [--axis rotation tilt brightness shadow]
+    python src/visualize_results.py matrix [--split test]
+    python src/visualize_results.py sweep [--axis rotation tilt brightness shadow]
 """
 import argparse
 import json
 from pathlib import Path
 import cv2
 import numpy as np
-from dataset_load import ROOT, get_data_root, load_image, errors
-from evaluate import LABELS, COLORS, read_results, load_best_config, build_backends, match_points
-from failure_examples import estimate, warp, CORRECT_PX
+from dataset_load import ROOT, get_data_root, load_image
+from evaluate import (BEST_PARAMETERS_DIR, LABELS, COLORS, read_results,
+                      load_best_config, build_backends, match_points)
+from failure_examples import MATCH_COLOR, estimate, warp
 from stress_test import synthesize
 
 # Corner-error bins (px at a 480px short side) shared by both views.
@@ -127,8 +128,8 @@ def plot_sweeps(args):
             frame = {"level": float(level), "image1": image1, "H": H, "methods": {}}
             for m in methods:
                 p0, p1 = match_points(backends[m], image0, image1)
-                estimated, inliers, scale = estimate(p0, p1, image0.shape, settings[m]["homography"])
-                frame["methods"][m] = {"p0": p0, "p1": p1, "correct": errors(H, p0, p1) < CORRECT_PX,
+                estimated, _, scale = estimate(p0, p1, image0.shape, settings[m]["homography"])
+                frame["methods"][m] = {"p0": p0, "p1": p1,
                                        "estimated": estimated, "error": corner_error(estimated, H, image0.shape, scale)}
             for backend in backends.values():
                 if hasattr(backend[1], "clear_memory"):
@@ -158,10 +159,9 @@ def plot_sweeps(args):
                 ax.imshow(canvas, cmap="gray", vmin=0, vmax=255)
                 f = frame["methods"][m]
                 shown = rng.permutation(len(f["p0"]))[:MAX_LINES]
-                for want, color, alpha in ((False, "#ff4d4d", .55), (True, "#3ddc68", .8)):
-                    pick = shown[f["correct"][shown] == want]
-                    segments = np.stack([f["p0"][pick], f["p1"][pick] + [w0, 0]], axis=1) if len(pick) else []
-                    ax.add_collection(LineCollection(segments, colors=color, linewidths=.7, alpha=alpha))
+                if len(shown):
+                    segments = np.stack([f["p0"][shown], f["p1"][shown] + [w0, 0]], axis=1)
+                    ax.add_collection(LineCollection(segments, colors=MATCH_COLOR, linewidths=.7, alpha=.7))
                 truth = warp(frame["H"], corners)
                 ax.plot(truth[:, 0] + w0, truth[:, 1], "-", color="#22d3ee", lw=1.8)
                 if f["estimated"] is not None:
@@ -172,8 +172,7 @@ def plot_sweeps(args):
                 ax.set_ylim(h0, 0)
                 ax.axis("off")
                 error = "no homography" if not np.isfinite(f["error"]) else f"corner error {f['error']:.1f}px"
-                ax.set_title(f"{'OK' if ok else 'FAIL'}   {m}: {LABELS[m]}   |   {len(f['p0'])} matches, "
-                             f"{(f['correct'].mean() if len(f['p0']) else 0):.0%} correct, {error}",
+                ax.set_title(f"{'OK' if ok else 'FAIL'}   {m}: {LABELS[m]}   |   {len(f['p0'])} matches, {error}",
                              fontsize=10, color="#2b8a3e" if ok else "#c92a2a", loc="left")
             curve.clear()
             x = [fr["level"] for fr in frames[:index + 1]]
@@ -193,7 +192,7 @@ def plot_sweeps(args):
             curve.grid(alpha=.25)
             curve.legend(fontsize=8, loc="upper left")
             fig.suptitle(f"{axis.capitalize()} sweep on train {args.sequence}/1.ppm: {frame['level']:.3g}\n"
-                         "green = correct match, red = wrong; cyan = true outline, yellow dashed = RANSAC estimate",
+                         "Purple = match, cyan = true outline, yellow dashed = RANSAC estimate",
                          fontsize=11)
 
         animation = FuncAnimation(fig, draw, frames=len(frames))
@@ -221,7 +220,7 @@ def main():
     sweep.add_argument("--data", type=Path, help="Local dataset; otherwise local default or download")
     sweep.add_argument("--config", type=Path, default=ROOT / "configs/experiment.json")
     sweep.add_argument("--cache", type=Path, default=ROOT / "data/feature_cache")
-    sweep.add_argument("--parameters", type=Path, default=ROOT / "configs/best_parameters")
+    sweep.add_argument("--parameters", type=Path, default=BEST_PARAMETERS_DIR)
     for p in (matrix, sweep):
         p.add_argument("--output", type=Path, default=ROOT / "results")
     args = parser.parse_args()

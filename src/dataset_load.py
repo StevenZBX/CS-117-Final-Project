@@ -52,10 +52,6 @@ def errors(H, p0, p1):
     result[valid] = np.linalg.norm(q[valid,:2]/q[valid,2,None] - p1[valid], axis=1)
     return result
 
-def score(err, threshold):
-    return float(np.mean(err < threshold)) if len(err) else 0.
-
-
 def homography_error(H, p0, p1, image_shape, ransac_threshold, max_iters, confidence):
     """Estimate a homography from matches with OpenCV RANSAC and score it against H.
 

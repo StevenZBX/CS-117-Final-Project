@@ -1,101 +1,85 @@
-# Project overview
+# Summary
 
-This project compares SIFT + ratio test (A), SIFT + LightGlue (B), and SuperPoint + LightGlue (C) on HPatches. It selects each method's best matching parameters on 96 train sequences and evaluates them on 20 separate test sequences, with CSV results and notebook visualizations.
+We compare three local-feature pipelines for estimating homographies on HPatches: SIFT + ratio test (A), SIFT + LightGlue (B), and SuperPoint + LightGlue (C). We select matching and RANSAC thresholds on 96 train sequences and evaluate on a separate 20-sequence test split. Across the 100 saved test pairs, C has the highest mean homography AUC at **60.05%**, compared with **52.20%** for B and **51.46%** for the SIFT baseline A.
 
-# Environment setup
+# Code map
 
-Use Python 3.10+ and Git. Open a terminal and run:
+| Path | What it does |
+| --- | --- |
+| [src/dataset_load.py](src/dataset_load.py) | Downloads HPatches, validates the fixed splits, loads image pairs, and computes geometric errors and AUC. |
+| [src/method_A.py](src/method_A.py) | Extracts SIFT or RootSIFT features and matches them with Lowe's ratio test. |
+| [src/method_B.py](src/method_B.py) | Matches the same RootSIFT features as A with pretrained LightGlue. |
+| [src/method_C.py](src/method_C.py) | Extracts SuperPoint features and matches them with pretrained LightGlue. |
+| [src/train.py](src/train.py) | Searches matching and RANSAC thresholds and saves the settings with the highest train mean AUC. |
+| [src/evaluate.py](src/evaluate.py) | Scores the test pairs and computes per-method AUCs and paired bootstrap intervals. |
+| [src/stress_test.py](src/stress_test.py) | Measures sensitivity to synthetic brightness, shadow, rotation, and tilt. |
+| [src/failure_examples.py](src/failure_examples.py) | Draws ground-truth and estimated homographies and matches for three selected examples. |
+| [src/visualize_results.py](src/visualize_results.py) | Plots per-pair success matrices and animates synthetic transformations. |
+| [src/demo.ipynb](src/demo.ipynb) | Previews HPatches and compares train and test AUC by sequence type. |
+| [configs/](configs/) | Stores experiment settings and data-source metadata. |
+| [splits/](splits/) | Stores the fixed HPatches train and test sequence lists. |
+
+# Borrowed code, models, and data
+
+| Source | Use in this project |
+| --- | --- |
+| [OpenCV](https://github.com/opencv/opencv) | Provides SIFT extraction, descriptor matching, image transforms, and RANSAC homography estimation. |
+| [LightGlue source at the pinned commit](https://github.com/cvg/LightGlue/tree/5a650c444718caffc2669dc0094cde908f42dd73) | Installed as an upstream Python dependency. The project calls its public APIs from methods B and C. |
+| [SIFT LightGlue checkpoint](https://github.com/cvg/LightGlue/releases/download/v0.1_arxiv/sift_lightglue.pth) and [SuperPoint LightGlue checkpoint](https://github.com/cvg/LightGlue/releases/download/v0.1_arxiv/superpoint_lightglue.pth) | Pretrained matchers for B and C, respectively. |
+| [SuperPoint model paper](https://arxiv.org/abs/1712.07629) and [pretrained SuperPoint checkpoint](https://github.com/cvg/LightGlue/releases/download/v0.1_arxiv/superpoint_v1.pth) | Pretrained keypoint detector and descriptor extractor for C, loaded via the LightGlue package. |
+| [HPatches](https://github.com/hpatches/hpatches-dataset) and [Kaggle mirror](https://www.kaggle.com/datasets/javidtheimmortal/hpatches-sequence-release) | Supplies 116 full-image sequences and ground-truth homographies. The scripts download the Kaggle copy by default. |
+| [Glue Factory](https://github.com/cvg/glue-factory) | Reference for the HPatches corner-error and AUC protocol implemented in `src/dataset_load.py`. |
+
+The LightGlue revision and optional checkout are documented in [third_party/](third_party/). Codex assisted with this README and updated the setup paths and figure exports in `src/demo.ipynb`.
+
+# Setup and experiments
+
+## Install from a fresh clone
+
+Use Git and Python 3.10 or newer. From a terminal, run:
 
 ```bash
 git clone https://github.com/StevenZBX/CS-117-Final-Project.git
 cd CS-117-Final-Project
 python3 -m venv .venv
-```
-
-Activate the environment:
-
-```bash
-# macOS / Linux
 source .venv/bin/activate
+python -m pip install -e .
 ```
 
-```powershell
-# Windows PowerShell (use python instead of python3 when creating the environment)
-.\.venv\Scripts\Activate.ps1
-```
+On Windows PowerShell, create the environment with `python -m venv .venv` and activate it with `.\.venv\Scripts\Activate.ps1`.
 
-From the project root, install all dependencies with one command:
+On the first run, the scripts download HPatches through KaggleHub and the relevant model weights from the linked LightGlue release. Allow about 2 GB for HPatches. To use a local copy, extract it to `data/hpatches-sequences-release/` or pass `--data PATH` to a data-dependent command. The expected directory contains the 116 `i_*` and `v_*` sequence folders. Commands select CUDA, MPS, or CPU automatically where supported. Use `--device cpu` to force CPU execution.
+
+## Reproduce the experiments
+
+Run from the repository root:
 
 ```bash
-pip install -e .
+python src/train.py
+python src/evaluate.py
+python src/stress_test.py
+python src/failure_examples.py
+python src/visualize_results.py matrix
+python src/visualize_results.py sweep
 ```
 
-`pyproject.toml` declares the dependencies, including the pinned LightGlue revision and its dependencies. No separate requirements installation or LightGlue clone is needed. `train.py` selects matching parameters for the three pretrained/baseline methods.
+- **Parameter selection and test comparison.** The search evaluates three matching thresholds per method and eight RANSAC thresholds on the train split. Training saves the selected settings under `results/best_parameters/`. Evaluation loads them and writes 100 pair scores per method plus a summary. A subset such as `--methods A C` can be passed to both commands. The test summary covers the methods in that evaluation run, so run all three methods to produce the three-way comparison.
+- **Synthetic stress test.** Uses 96 train images and changes brightness, shadow, rotation or tilt one factor at a time. Outputs are saved under `results/stress/`. A smaller run, `python src/stress_test.py --methods A --axes brightness --num-images 4 --output results/stress/quick`, checks the six brightness levels and writes a separate curve, examples, and CSVs for method A.
+- **Failure examples and visualizations.** The failure-example script renders three selected cases with all methods. The matrix command redraws the test figure from existing pair CSVs. The sweep command animates rotation, tilt, and brightness by default. Use `--axis rotation` to run just the rotation sweep.
+- **Quick baseline evaluation.** `python src/evaluate.py --methods A --output results/quick-baseline` uses the saved SIFT parameters to reproduce the baseline test scores without running the train search or downloading pretrained weights. The matrix is a data-free check once the test CSVs are available.
+- **Notebook figures.** Run `python -m pip install -e ".[notebook]"` followed by `python -m jupyterlab`. Open `src/demo.ipynb` and run all cells with the project environment. The notebook reuses valid pair CSVs and regenerates missing scores. The **Train comparison** and **Test comparison** sections save the comparison figures to `results/`.
 
-The dataset is downloaded automatically if `data/hpatches-sequences-release/` is absent. Initial setup and model-weight downloads require internet access. Devices are selected automatically in the order CUDA → MPS → CPU; use `--device cuda`, `--device mps`, or `--device cpu` to choose explicitly.
+# Results
 
-# How to get results
+Mean homography AUC averages the AUCs at 1, 3, and 5 pixels, measured at a 480-pixel image short side. AUC uses the mean error of the four corners under the RANSAC-estimated homography. The test summary reports 95% bootstrap intervals using whole sequences as resampling units. Per-pair CSVs also record match counts, RANSAC inlier counts, and corner errors.
 
-Run both commands from the project root:
-
-```bash
-python scripts/train.py
-python scripts/evaluate.py
-```
-
-Both default to A, B, and C. To run a subset, add the same selection to both commands, for example `--methods A C`.
-
-- `train.py` searches, using only the 96 train sequences, three matching-parameter values per method crossed with nine RANSAC thresholds (matching runs once per value; RANSAC reuses the matches). It selects the combination with the highest mean homography AUC@1/3/5px (see below), saves each method's best matching parameter and RANSAC threshold to `configs/best_parameters/A.csv`, `B.csv`, and `C.csv`, and the best candidate's 480 pair scores to `results/train_A.csv`, `train_B.csv`, and `train_C.csv`.
-- `evaluate.py` loads those saved parameters and uses only the 20 test sequences. It saves 100 pair scores per method to `results/test_A.csv`, `test_B.csv`, and `test_C.csv`, and the final comparison of the methods evaluated in that run to `results/test_summary.csv`.
-- Successful re-runs overwrite the corresponding outputs. Training here means parameter selection, not training neural-network weights.
-
-# Metrics
-
-The primary comparison is RANSAC homography accuracy; MMA and match counts are diagnostics.
-
-**Homography accuracy (primary).** A homography is estimated from each method's matches alone with OpenCV RANSAC (`cv2.findHomography`). The four corners of the reference image (`1.ppm`) are warped by this estimate and by the ground-truth homography, and the corner error is their mean distance. Too few matches and too many outliers both increase this error, so it balances precision and recall. Following LightGlue's HPatches protocol, errors and RANSAC thresholds are expressed in pixels at a 480px image short side, so a threshold means the same for every sequence regardless of image size. Homography AUC@1/3/5px is the normalized area under the cumulative corner-error curve over all pairs, computed as in glue-factory. Parameter selection uses the mean of the three AUCs.
-
-`test_summary.csv` reports each method's AUCs and every pairwise difference with a 95% bootstrap interval. Whole sequences are resampled, because the five pairs of a sequence are correlated, and all methods share the resamples. A difference whose interval includes 0 is not distinguishable on this 20-sequence test split.
-
-Each pair row in the per-method CSVs contains:
-
-- `num_matches` and `mma@1` … `mma@10`: mean matching accuracy, the fraction of returned matches whose ground-truth reprojection error is below 1–10 resized-image pixels. This measures precision only; stricter filters always raise it.
-- `num_inliers`: RANSAC inlier count.
-- `h_error`: corner error in resized-image pixels; `h_error_norm`: the same error at a 480px short side, used for AUC. Both are `inf` when there are fewer than 4 matches or estimation fails.
-
-All of these settings (normalization, RANSAC candidates and iterations, AUC thresholds, bootstrap samples) are in the `homography` section of `configs/experiment.json`.
-
-# Synthetic stress test
-
-```bash
-python scripts/stress_test.py
-```
-
-A separate diagnostic that shows where each method starts to fail. Each source image (the reference `1.ppm` of a train sequence, all 96 by default; `--num-images N` uses fewer) is paired with a synthetic copy whose change is known exactly. One factor changes at a time, over six increasing levels; the first level is no change:
-
-- `brightness`: global intensity gain 1 → 0.06, requantized to 8 bits.
-- `shadow`: a linear ramp from gain 1 to 0.05 across the image, in a random direction.
-- `rotation`: in-plane rotation 0 → 180°.
-- `tilt`: out-of-plane rotation of the image plane 0 → 75° about a random in-plane axis, seen by a pinhole camera with a ~53° field of view.
-
-It uses the saved train parameters and the same scoring as `evaluate.py`, never selects parameters and never reads the test split. It writes per-pair scores to `results/stress_A.csv`, `stress_B.csv`, and `stress_C.csv`; mean AUC per method, factor and level with a 95% bootstrap interval over source images to `results/stress_summary.csv`; the curves to `results/stress_test.png`; and one image at every level to `results/stress_examples.png`.
-
-Limits: changes are a single plane warp or a pixel-wise gain, so there is no parallax, occlusion, cast shadow or specularity, and real cameras would partly undo a global darkening with exposure. SuperPoint and LightGlue were pretrained on synthetic homographies with photometric augmentation, so this setting is close to their training data. Read it as controlled behavior per factor, not as a replacement for the HPatches test.
-
-# Failure examples
-
-```bash
-python scripts/failure_examples.py
-```
-
-Draws one pair per method where it fails and another method succeeds, showing all three methods on each pair, with correct (green) and wrong (red) matches and the true (cyan) and RANSAC-estimated (yellow) outlines, to `results/failure_examples.png`: A fails on test `i_miniature` 1→5, B fails on test `i_pool` 1→3 (day vs night), and C fails on a 90° synthetic rotation of a train image. Each panel is also saved without a title to `results/failure_examples/` for slides.
-
-# Success/failure visualizations
-
-```bash
-python scripts/visualize_results.py matrix            # results/test_matrix.png (add --split train for train)
-python scripts/visualize_results.py sweep             # results/sweep_rotation.gif, sweep_tilt.gif, sweep_brightness.gif
-```
-
-- `matrix` reads the saved per-pair CSVs and colors every pair × method by corner error (< 1px, 1–3px, 3–5px, ≥ 5px fail, no homography), grouped into illumination and viewpoint sequences, with each method's success count.
-- `sweep` changes one synthetic factor continuously on a train image (`--sequence`, default `i_ajuntament`) and animates A/B/C's matches, true and estimated outlines, and the corner error traced against the change. Each GIF's last frame is also saved as a PNG. `--dpi` trades sharpness for file size (about 5–8 MB at the default).
+| Result | Produced by | Saved output |
+| --- | --- | --- |
+| SIFT + ratio-test test baseline, 51.46% mean AUC | `python src/evaluate.py --methods A` | [results/test_A.csv](results/test_A.csv) |
+| Three-way test comparison, A 51.46%, B 52.20%, C 60.05% mean AUC | `python src/evaluate.py` | [A pair scores](results/test_A.csv), [B pair scores](results/test_B.csv), [C pair scores](results/test_C.csv), [test summary and intervals](results/test_summary.csv) |
+| Train parameter search and selected settings | `python src/train.py` | [Best parameters](results/best_parameters/) and [A](results/train_A.csv), [B](results/train_B.csv), [C](results/train_C.csv) train scores |
+| Train and test AUC by illumination and viewpoint | `src/demo.ipynb`, **Train comparison** and **Test comparison** sections | `results/train_comparison.png`, `results/test_comparison.png` |
+| Synthetic stress curves and transformation examples | `python src/stress_test.py` | [Summary CSV](results/stress/stress_summary.csv), [A](results/stress/stress_A.csv), [B](results/stress/stress_B.csv), [C](results/stress/stress_C.csv) per-pair scores, [curves](results/stress/stress_test.png), [transformation examples](results/stress/stress_examples.png) |
+| Three failure cases and individual match panels | `python src/failure_examples.py` | [Combined figure](results/failure_examples.png), [individual panels](results/failure_examples/) |
+| Test success/failure matrix at the 5 px threshold | `python src/visualize_results.py matrix` | [Test matrix](results/test_matrix.png) |
+| Rotation, tilt, and brightness sweeps | `python src/visualize_results.py sweep` | [Rotation GIF](results/sweep_rotation.gif) and [PNG](results/sweep_rotation.png), [tilt GIF](results/sweep_tilt.gif) and [PNG](results/sweep_tilt.png), [brightness GIF](results/sweep_brightness.gif) and [PNG](results/sweep_brightness.png) |

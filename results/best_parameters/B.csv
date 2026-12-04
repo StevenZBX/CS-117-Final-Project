@@ -1,0 +1,2 @@
+method,parameter,value,ransac_threshold,selection_metric,train_score,config_id,train_manifest_id
+B,filter_threshold,0.2,8.0,mean_h_auc,0.6044950301906508,73d5a405f2d9182243a6f39c780e4601dac0995e0602b08da93a556975054379,6f4682160c5bfb23a03203af335c4fbf76a7f18e4c1147c5b8c42ed53dfe4b63

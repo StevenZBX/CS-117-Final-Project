@@ -5,6 +5,7 @@ __pycache__/
 .ipynb_checkpoints/
 third_party/*
 !third_party/README.md
+!third_party/third_party_versions.json
 data/
 datasets/
 weights/

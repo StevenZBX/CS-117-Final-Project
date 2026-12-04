@@ -9,14 +9,14 @@ import time
 import tempfile
 import cv2
 import numpy as np
-from dataset_load import (ROOT, get_data_root, validate_splits, load_pairs, errors, score,
+from dataset_load import (ROOT, get_data_root, validate_splits, load_pairs,
                           homography_error, error_auc)
 
 MODULES = {"A": "method_A", "B": "method_B", "C": "method_C"}
-FIELDS = (["sequence", "category", "k", "num_matches"] + [f"mma@{t}" for t in range(1, 11)]
-          + ["num_inliers", "h_error", "h_error_norm"])
+BEST_PARAMETERS_DIR = ROOT / "results/best_parameters"
+FIELDS = ["sequence", "category", "k", "num_matches", "num_inliers", "h_error", "h_error_norm"]
 PARAMETER_FIELDS = ["method", "parameter", "value", "ransac_threshold", "selection_metric", "train_score",
-                    "train_mma@3", "config_id", "train_manifest_id"]
+                    "config_id", "train_manifest_id"]
 SUMMARY_FIELDS = ["comparison", "metric", "value", "ci_low", "ci_high"]
 
 
@@ -31,19 +31,17 @@ def auc_names(config):
 
 
 def summarize(rows, config):
-    """Pair-set summary: homography AUCs (normalized corner error) over all pairs, plus
-    mean MMA@3, match and RANSAC inlier counts."""
+    """Summarize normalized corner-error AUCs, match counts, and RANSAC inlier counts."""
     thresholds = config["homography"]["auc_thresholds"]
     aucs = error_auc([row["h_error_norm"] for row in rows], thresholds)
     return {**{f"h_auc@{t}": auc for t, auc in zip(thresholds, aucs)},
             "mean_h_auc": float(np.mean(aucs)),
-            "mma@3": float(np.mean([row["mma@3"] for row in rows])),
             "num_matches": float(np.mean([row["num_matches"] for row in rows])),
             "num_inliers": float(np.mean([row["num_inliers"] for row in rows]))}
 
 
 def format_summary(summary):
-    return " ".join(f"{key}={value:.4f}" if key.startswith(("h_auc", "mean_h_auc", "mma"))
+    return " ".join(f"{key}={value:.4f}" if key.startswith(("h_auc", "mean_h_auc"))
                     else f"{key}={value:.0f}" for key, value in summary.items())
 
 
@@ -152,8 +150,6 @@ def read_results(path):
     for row in rows:
         for key in ("k", "num_matches", "num_inliers"):
             row[key] = int(row[key])
-        for t in range(1, 11):
-            row[f"mma@{t}"] = float(row[f"mma@{t}"])
         row["h_error"] = float(row["h_error"])
         row["h_error_norm"] = float(row["h_error_norm"])
     return rows
@@ -183,9 +179,6 @@ def write_results(path, rows):
 
 
 def validate_config(config, methods):
-    if (config["thresholds"] != list(range(1, 11)) or config["pixel_coordinates"] != "resized"
-            or config["zero_matches"] != "zero" or config["threshold_comparison"] != "strict_less_than"):
-        raise ValueError("Unsupported scoring configuration")
     if config["max_side"] <= 0 or config["max_keypoints"] <= 0 or not 0 < config["ratio"] < 1:
         raise ValueError("Invalid feature configuration")
     if "B" in methods and config["descriptor_normalization"] != "rootsift":
@@ -215,7 +208,7 @@ def train_manifest_id():
 def load_best_config(method, config, parameters):
     path = Path(parameters) / f"{method}.csv"
     if not path.is_file():
-        raise FileNotFoundError(f"Missing best parameters: {path}. Run python scripts/train.py --methods {method}, or use --use-defaults explicitly.")
+        raise FileNotFoundError(f"Missing best parameters: {path}. Run python src/train.py --methods {method}, or use --use-defaults explicitly.")
     with path.open(newline="") as handle:
         reader = csv.DictReader(handle)
         if reader.fieldnames != PARAMETER_FIELDS:
@@ -229,14 +222,14 @@ def load_best_config(method, config, parameters):
             or row["selection_metric"] != selection_metric(config)
             or row["config_id"] != config_id(config) or row["train_manifest_id"] != train_manifest_id()):
         raise ValueError(f"Saved parameters do not match current configuration/train manifest: {path}. Rerun train.py.")
-    value, train_score, accuracy = float(row["value"]), float(row["train_score"]), float(row["train_mma@3"])
+    value, train_score = float(row["value"]), float(row["train_score"])
     ransac = float(row["ransac_threshold"])
     if (not np.isfinite(value) or not 0 < value < 1
             or ransac not in config["homography"]["ransac_threshold_candidates"]
-            or not all(np.isfinite(x) and 0 <= x <= 1 for x in (train_score, accuracy))):
+            or not 0 <= train_score <= 1):
         raise ValueError(f"Invalid best-parameter values: {path}")
     print(f"{method}: saved {parameter}={value}, RANSAC threshold={ransac}px, "
-          f"train {row['selection_metric']}={train_score:.6f}, train MMA@3={accuracy:.6f}")
+          f"train {row['selection_metric']}={train_score:.6f}")
     return {**config, parameter: value, "homography": {**config["homography"], "ransac_reproj_threshold": ransac}}
 
 
@@ -251,11 +244,9 @@ def match_pairs(name, config, data, ids, cache, device):
         for k in range(2, 7):
             image0, image1, H = load_pairs(data / sequence, k, config["max_side"])
             p0, p1 = match_points(backend, image0, image1)
-            err = errors(H, p0, p1)
             matched.append({"sequence": sequence,
                             "category": "illumination" if sequence.startswith("i_") else "viewpoint",
                             "k": k, "num_matches": len(p0),
-                            **{f"mma@{t}": score(err, t) for t in range(1, 11)},
                             "p0": p0, "p1": p1, "H": H, "shape": image0.shape[:2]})
         if hasattr(backend[1], "clear_memory"):
             backend[1].clear_memory()
@@ -324,7 +315,7 @@ def main(default_methods=None):
     parser.add_argument("--config", type=Path, default=ROOT / "configs/experiment.json")
     parser.add_argument("--cache", type=Path, default=ROOT / "data/feature_cache")
     parser.add_argument("--output", type=Path, default=ROOT / "results")
-    parser.add_argument("--parameters", type=Path, default=ROOT / "configs/best_parameters")
+    parser.add_argument("--parameters", type=Path, default=BEST_PARAMETERS_DIR)
     parser.add_argument("--use-defaults", action="store_true", help="Explicitly use the base configuration instead of saved train parameters")
     args = parser.parse_args()
     if len(set(args.methods)) != len(args.methods):
@@ -350,9 +341,6 @@ def validate_results(results):
             if row['category'] != category or int(row['k']) not in range(2,7):
                 raise ValueError(f'Invalid category/pair: {key}')
             if row['num_matches'] < 0:raise ValueError('Negative match count')
-            values=[float(row[f'mma@{t}']) for t in range(1,11)]
-            if not all(np.isfinite(v) and 0<=v<=1 for v in values) or values != sorted(values):
-                raise ValueError('MMA must be finite, within [0,1], and monotone')
             if not 0 <= row['num_inliers'] <= row['num_matches']:
                 raise ValueError('RANSAC inliers must be between 0 and the match count')
             for key in ('h_error','h_error_norm'):
@@ -367,59 +355,45 @@ def validate_results(results):
 
 def plot_results(results, figure=None, split="test", auc_thresholds=(1, 3, 5), bootstrap_samples=1000,
                  normalized_short_side=480):
-    """Primary panels: RANSAC homography accuracy and AUC with 95% sequence-bootstrap CIs.
-    Diagnostic panels: MMA by pair index, MMA by threshold, matches vs RANSAC inliers."""
+    """Plot mean homography AUC by sequence type with 95% bootstrap intervals."""
     import matplotlib.pyplot as plt
+
     validate_results(results)
-    methods=[m for m in LABELS if m in results]
-    auc_thresholds=list(auc_thresholds)
-    fig,axes=plt.subplots(5,2,figsize=(12,19))
-    width=.8/len(methods)
-    for j,category in enumerate(['illumination','viewpoint']):
-        subs={m:[r for r in results[m] if r['category']==category] for m in methods}
-        if not subs[methods[0]]:continue
-        draws=bootstrap_aucs(subs,auc_thresholds,bootstrap_samples)
-        for i,method in enumerate(methods):
-            sub=subs[method]
-            h_errors=np.array([r['h_error_norm'] for r in sub],dtype=float)
-            aucs=np.array(error_auc(h_errors,auc_thresholds))
-            axes[0,j].plot(range(1,11),[np.mean(h_errors<t) for t in range(1,11)],'o-',color=COLORS[method],
-                           label=f'{method}: {LABELS[method]}')
-            low,high=np.percentile(draws[method][:,:len(auc_thresholds)],[2.5,97.5],axis=0)
-            x=np.arange(len(auc_thresholds))+(i-(len(methods)-1)/2)*width
-            bars=axes[1,j].bar(x,aucs,width,color=COLORS[method],label=method,capsize=3,
-                               yerr=[np.maximum(aucs-low,0),np.maximum(high-aucs,0)])
-            axes[1,j].bar_label(bars,fmt='%.3f',padding=2,fontsize=7,label_type='center',color='white')
-            ks=sorted(set(int(r['k']) for r in sub))
-            mean3=np.mean([r['mma@3'] for r in sub])
-            axes[2,j].plot(ks,[np.mean([r['mma@3'] for r in sub if int(r['k'])==k]) for k in ks],
-                           'o-',color=COLORS[method],label=f'{method} (mean {mean3:.4f})')
-            axes[3,j].plot(range(1,11),[np.mean([r[f'mma@{t}'] for r in sub]) for t in range(1,11)],
-                           'o-',color=COLORS[method],label=method)
-            matches=np.mean([r['num_matches'] for r in sub]);inliers=np.mean([r['num_inliers'] for r in sub])
-            axes[4,j].bar(method,matches,color=COLORS[method],alpha=.35,width=.55)
-            bar=axes[4,j].bar(method,inliers,color=COLORS[method],width=.55)
-            axes[4,j].text(i,matches,f'{matches:.0f}',ha='center',va='bottom',fontsize=9)
-            axes[4,j].bar_label(bar,fmt='%.0f',label_type='center',color='white',fontsize=9)
-        unit=f'px @ {normalized_short_side}px short side'
-        axes[0,j].set(title=category.capitalize(),xlabel=f'Mean corner error threshold ({unit})',ylim=(0,1))
-        axes[1,j].set(xticks=range(len(auc_thresholds)),xticklabels=[f'AUC@{t}px' for t in auc_thresholds],ylim=(0,1))
-        axes[2,j].set(xlabel='Target image index k (pair 1 -> k)',xticks=range(2,7),ylim=(0,1))
-        axes[3,j].set(xlabel='Match reprojection threshold (resized-image pixels)',ylim=(0,1))
-        axes[4,j].set(xlabel='Method (light: returned matches, solid: RANSAC inliers)')
-        axes[4,j].margins(y=.15)
-        for row in (0,1,2):axes[row,j].legend(fontsize=8)
-    axes[0,0].set_ylabel('Homography accuracy (RANSAC)');axes[1,0].set_ylabel('Homography AUC (95% CI)')
-    axes[2,0].set_ylabel('MMA@3px');axes[3,0].set_ylabel('MMA');axes[4,0].set_ylabel('Mean count per pair')
-    for ax in axes.flat:ax.grid(axis='y',alpha=.25)
-    pairs=len(next(iter(results.values())))
-    fig.suptitle(f'HPatches {split} | {" / ".join(methods)} | {pairs} pairs per method',fontsize=15)
-    fig.tight_layout(rect=(0,0,1,.97))
+    methods = [method for method in LABELS if method in results]
+    fig, axes = plt.subplots(1, 2, figsize=(10.6, 4.5), sharey=True, layout="constrained")
+    for ax, category in zip(axes, ("illumination", "viewpoint")):
+        group = {
+            method: [row for row in results[method] if row["category"] == category]
+            for method in methods
+        }
+        ax.set(title=category.capitalize(), ylim=(0, 1.05))
+        if not group[methods[0]]:
+            ax.text(0.5, 0.5, "No image pairs", transform=ax.transAxes, ha="center")
+            continue
+        scores = np.array([
+            np.mean(error_auc([row["h_error_norm"] for row in group[method]], auc_thresholds))
+            for method in methods
+        ])
+        draws = bootstrap_aucs(group, auc_thresholds, bootstrap_samples)
+        low, high = np.percentile([draws[method][:, -1] for method in methods], [2.5, 97.5], axis=1)
+        bars = ax.bar(
+            methods, scores, width=0.58, color=[COLORS[method] for method in methods],
+            yerr=np.maximum([scores - low, high - scores], 0), capsize=5,
+        )
+        ax.set_xticks(range(len(methods)), [f"{method}\n{LABELS[method]}" for method in methods])
+        ax.bar_label(bars, fmt="%.3f", label_type="center", color="white", fontweight="bold")
+        ax.set_axisbelow(True)
+        ax.grid(axis="y", alpha=0.25)
+    axes[0].set_ylabel("Mean Homography AUC (95% CI)")
+    tolerances = "/".join(map(str, auc_thresholds))
+    fig.suptitle(
+        f"HPatches {split} · Mean Homography AUC ({tolerances} px)"
+        f" at a {normalized_short_side} px short side"
+    )
     if figure is not None:
-        fig.savefig(figure,dpi=160)
+        fig.savefig(figure, dpi=160)
         plt.close(fig)
     return fig
-
 
 
 if __name__ == "__main__":

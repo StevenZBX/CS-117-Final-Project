@@ -2,12 +2,12 @@
 
 Each row shows all three methods (A, B, C) on the same pair, with their saved train parameters;
 the row label names the failing method and the one that works. Each panel is also saved untitled
-to results/failure_examples/<row>_<sequence>_<value>_<method>.png for slides. Lines are matches: green if the ground-truth reprojection error is
-below 3px, red otherwise (at most 200 drawn, sampled at random). On the right image, the cyan
+to results/failure_examples/<row>_<sequence>_<value>_<method>.png for slides. Up to 200
+matches are sampled and drawn in purple. On the right image, the cyan
 outline is image 0's border under the ground-truth homography and the yellow dashed outline is
 under the RANSAC estimate; the title gives their mean corner error at a 480px short side.
 
-Cases (chosen from results/test_*.csv and results/stress_*.csv):
+Cases (chosen from results/test_*.csv and results/stress/stress_*.csv):
 - A fails, B succeeds on i_miniature 1->5: same SIFT keypoints, so the matcher is the difference.
 - B fails, C succeeds on i_pool 1->3 (day vs night): SIFT features themselves break down.
 - C fails, A succeeds on a 90-degree synthetic rotation: SuperPoint is not rotation invariant.
@@ -17,8 +17,8 @@ import json
 from pathlib import Path
 import cv2
 import numpy as np
-from dataset_load import ROOT, get_data_root, load_image, load_pairs, errors
-from evaluate import LABELS, load_best_config, build_backends, match_points
+from dataset_load import ROOT, get_data_root, load_image, load_pairs
+from evaluate import BEST_PARAMETERS_DIR, LABELS, load_best_config, build_backends, match_points
 from stress_test import synthesize
 
 CASES = [  # failing method, contrasting method, source, sequence, target index or rotation
@@ -26,7 +26,7 @@ CASES = [  # failing method, contrasting method, source, sequence, target index 
     ("B", "C", "hpatches", "i_pool", 3),
     ("C", "A", "rotation", "i_ajuntament", 90),
 ]
-CORRECT_PX = 3
+MATCH_COLOR = "#d8a6ff"
 MAX_LINES = 200
 
 
@@ -62,12 +62,10 @@ def draw(ax, image0, image1, H, p0, p1, estimated, inliers, scale, method, title
     canvas = np.zeros((max(h0, h1), w0 + w1), np.uint8)
     canvas[:h0, :w0], canvas[:h1, w0:] = image0, image1
     ax.imshow(canvas, cmap="gray", vmin=0, vmax=255)
-    correct = errors(H, p0, p1) < CORRECT_PX
     rng = np.random.default_rng(0)
     shown = rng.permutation(len(p0))[:MAX_LINES]
-    for want, color, alpha in ((False, "#e03131", .5), (True, "#2fb344", .7)):  # correct drawn on top
-        for i in shown[correct[shown] == want]:
-            ax.plot([p0[i, 0], p1[i, 0] + w0], [p0[i, 1], p1[i, 1]], "-", color=color, lw=.6, alpha=alpha)
+    for i in shown:
+        ax.plot([p0[i, 0], p1[i, 0] + w0], [p0[i, 1], p1[i, 1]], "-", color=MATCH_COLOR, lw=.6, alpha=.7)
     corners = np.array([[0, 0], [w0 - 1, 0], [w0 - 1, h0 - 1], [0, h0 - 1], [0, 0]], np.float64)
     truth = warp(H, corners)
     ax.plot(truth[:, 0] + w0, truth[:, 1], "-", color="#22d3ee", lw=2)
@@ -83,7 +81,6 @@ def draw(ax, image0, image1, H, p0, p1, estimated, inliers, scale, method, title
     verdict = "FAIL" if not error < 5 else "OK"
     if title:
         ax.set_title(f"{verdict}  {method}: {LABELS[method]}\n{len(p0)} matches, "
-                     f"{(correct.mean() if len(p0) else 0):.0%} correct (<{CORRECT_PX}px), "
                      f"{int(inliers.sum())} RANSAC inliers, corner error {error:.1f}px",
                      fontsize=10, color="#c92a2a" if verdict == "FAIL" else "#2b8a3e")
     return error
@@ -123,7 +120,7 @@ def run(args):
         grid[row, 0].text(0, -0.13, f"{label}  ({failing} fails, {contrast} works)",
                           transform=grid[row, 0].transAxes, fontsize=11, weight="bold")
     fig.suptitle("Failure examples (each row: same pair, methods A, B, C)\n"
-                 "green = correct match, red = wrong match; cyan = true outline, yellow dashed = RANSAC estimate",
+                 "Purple = match, cyan = true outline, yellow dashed = RANSAC estimate",
                  fontsize=13)
     fig.tight_layout(rect=(0, 0, 1, .95), h_pad=3)
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -138,7 +135,7 @@ def main():
     parser.add_argument("--data", type=Path, help="Local dataset; otherwise local default or download")
     parser.add_argument("--config", type=Path, default=ROOT / "configs/experiment.json")
     parser.add_argument("--cache", type=Path, default=ROOT / "data/feature_cache")
-    parser.add_argument("--parameters", type=Path, default=ROOT / "configs/best_parameters")
+    parser.add_argument("--parameters", type=Path, default=BEST_PARAMETERS_DIR)
     parser.add_argument("--output", type=Path, default=ROOT / "results/failure_examples.png")
     run(parser.parse_args())
 

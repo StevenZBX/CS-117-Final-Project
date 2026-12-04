@@ -6,7 +6,7 @@ import argparse
 import json
 from pathlib import Path
 from dataset_load import ROOT, get_data_root, validate_splits
-from evaluate import (MODULES, PARAMETER_FIELDS, config_id, train_manifest_id, selection_metric,
+from evaluate import (BEST_PARAMETERS_DIR, MODULES, PARAMETER_FIELDS, config_id, train_manifest_id, selection_metric,
                       summarize, format_summary, validate_config, validate_results, match_pairs,
                       score_pairs, write_results, write_csv)
 
@@ -50,15 +50,15 @@ def train(args):
         write_results(result_path, rows)
         write_csv(parameter_path, [{"method": name, "parameter": parameter, "value": value,
                                    "ransac_threshold": ransac, "selection_metric": metric,
-                                   "train_score": summary[metric], "train_mma@3": summary["mma@3"],
+                                   "train_score": summary[metric],
                                    "config_id": config_id(config), "train_manifest_id": manifest_id}],
                   PARAMETER_FIELDS)
         saved[name] = parameter_path
         boundary = [label for label, chosen, grid in ((parameter, value, CANDIDATES[name]),
                                                        ("ransac", ransac, ransac_candidates))
                     if chosen in (grid[0], grid[-1])]
-        print(f"{name}: best {parameter}={value}, ransac={ransac}px, train {metric}={summary[metric]:.6f}, "
-              f"train MMA@3={summary['mma@3']:.6f}; saved {parameter_path}"
+        print(f"{name}: best {parameter}={value}, ransac={ransac}px, train {metric}={summary[metric]:.6f}; "
+              f"saved {parameter_path}"
               + (f"  [note: {', '.join(boundary)} at the edge of its candidate grid]" if boundary else ""))
     return saved
 
@@ -71,7 +71,7 @@ def main():
     parser.add_argument("--config", type=Path, default=ROOT / "configs/experiment.json")
     parser.add_argument("--cache", type=Path, default=ROOT / "data/feature_cache")
     parser.add_argument("--output", type=Path, default=ROOT / "results")
-    parser.add_argument("--parameters", type=Path, default=ROOT / "configs/best_parameters")
+    parser.add_argument("--parameters", type=Path, default=BEST_PARAMETERS_DIR)
     args = parser.parse_args()
     if len(set(args.methods)) != len(args.methods):
         parser.error("Duplicate methods")

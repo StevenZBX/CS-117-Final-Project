@@ -1,2 +1,0 @@
-method,parameter,value,ransac_threshold,selection_metric,train_score,train_mma@3,config_id,train_manifest_id
-A,ratio,0.9,3.0,mean_h_auc,0.5771272560042763,0.581960268500692,94c2cbda919949e107dd4e62ea08054179875bd8596a21a34b10864708b469b5,6f4682160c5bfb23a03203af335c4fbf76a7f18e4c1147c5b8c42ed53dfe4b63
